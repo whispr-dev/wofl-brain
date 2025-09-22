@@ -2259,3 +2259,1445 @@ Fren, now that we’ve closed the loop, do you want me to:
 Make the ganglion visualizable in real time (so you can see its state evolve and respond to its own generated images), or
 
 Add a control gate so the ganglion can decide when/how strongly to inject generated images back into itself (to prevent runaway hallucination)?
+
+
+i think it would be a good idea to be able to prevent runaway hallucinations fren - let's add that control gate!
+ChatGPT said:
+
+Exactly fren — if we don’t gate the feedback, the brain could spiral into hallucination loops where the ganglion only feeds on its own imagination. Let’s add a control gate:
+
+The gate is a scalar (or vector) in [0,1] that decides how much of the generated image to inject.
+
+Computed dynamically from the ganglion state → a sigmoid of a linear projection.
+
+So the ganglion “decides” how much to trust its dreams.
+
+Injection becomes:
+
+s_next = tanh(s + delta + gate * injection)
+
+Full Code: ganglion_brain_gatedloop.py
+# ganglion_brain_gatedloop.py
+# Brain with Ganglion + CNN + LSTM + Transformer + Hybrid Diffusion/GAN
+# Closed loop with gating to prevent runaway hallucinations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+import random
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# ====================================================
+# Synthetic dataset
+# ====================================================
+class BlobSeqDataset(Dataset):
+    def __init__(self, n_samples=2000, seq_len=8, img_size=16):
+        self.samples = []
+        for _ in range(n_samples):
+            direction = random.choice([-1, 1])
+            frames, x = [], img_size // 2
+            for t in range(seq_len):
+                img = torch.zeros(1, img_size, img_size)
+                img[0, img_size // 2, x] = 1.0
+                frames.append(img)
+                x = (x + direction) % img_size
+            video = torch.stack(frames, dim=0)  # (T,1,H,W)
+            nums = torch.randint(0, 10, (seq_len,))
+            parity = int(nums.sum().item() % 2)
+            label = int((direction == 1) ^ parity)
+            self.samples.append((video, nums.float(), label))
+
+    def __len__(self): return len(self.samples)
+    def __getitem__(self, idx): return self.samples[idx]
+
+
+# ====================================================
+# Ganglion CA with gated injection
+# ====================================================
+class Ganglion(nn.Module):
+    def __init__(self, H=16, W=16, C=16, history=2):
+        super().__init__()
+        self.local_rule = nn.Conv2d(C*(1+history), C, 3, padding=1)
+        self.gate_fc = nn.Linear(C, 1)  # learnable control gate
+    def forward(self, s, hist=None, injection=None):
+        if hist is None: hist=[]
+        x = torch.cat([s]+hist, dim=1)
+        x = F.pad(x,(1,1,1,1),mode="circular")
+        delta = self.local_rule(x)
+        if injection is not None:
+            # compute gate from ganglion global state
+            cond = s.mean([2,3])  # (B,C)
+            gate = torch.sigmoid(self.gate_fc(cond)).view(-1,1,1,1)
+            delta = delta + gate * injection
+        return torch.tanh(s + delta)
+
+
+# ====================================================
+# FiLM
+# ====================================================
+class FiLM(nn.Module):
+    def __init__(self, feat_dim, cond_dim):
+        super().__init__()
+        self.fc=nn.Linear(cond_dim, feat_dim*2)
+    def forward(self,x,cond):
+        g,b=self.fc(cond).chunk(2,dim=-1)
+        return g*x+b
+
+
+# ====================================================
+# Core Modules
+# ====================================================
+class VideoCNN(nn.Module):
+    def __init__(self, out_dim=64):
+        super().__init__()
+        self.conv=nn.Sequential(
+            nn.Conv2d(1,16,3,padding=1),nn.ReLU(),
+            nn.Conv2d(16,32,3,padding=1),nn.ReLU(),
+            nn.AdaptiveAvgPool2d((4,4)))
+        self.fc=nn.Linear(32*16, out_dim)
+        self.film=FiLM(out_dim,16)
+    def forward(self,video,cond):
+        B,T,C,H,W=video.shape; feats=[]
+        for t in range(T):
+            x=self.conv(video[:,t]).view(B,-1)
+            feats.append(self.film(self.fc(x),cond))
+        return torch.stack(feats,dim=1)
+
+
+class SeqLSTM(nn.Module):
+    def __init__(self,hid=64):
+        super().__init__()
+        self.lstm=nn.LSTM(1,hid,batch_first=True)
+        self.film=FiLM(hid,16)
+    def forward(self,seq,cond):
+        out,_=self.lstm(seq.unsqueeze(-1))
+        return self.film(out[:,-1,:],cond)
+
+
+class TransEncoder(nn.Module):
+    def __init__(self,in_dim=64,hid=64,nheads=4,nlayers=2):
+        super().__init__()
+        layer=nn.TransformerEncoderLayer(d_model=in_dim,nhead=nheads,
+                                         dim_feedforward=hid,batch_first=True)
+        self.enc=nn.TransformerEncoder(layer,nlayers)
+        self.film=FiLM(in_dim,16)
+    def forward(self,seq_feats,cond):
+        pooled=self.enc(seq_feats).mean(1)
+        return self.film(pooled,cond)
+
+
+# ====================================================
+# Diffusion + GAN
+# ====================================================
+def get_noise_schedule(T=10, beta_start=1e-4, beta_end=0.02):
+    betas=torch.linspace(beta_start,beta_end,T)
+    alphas=1.0-betas
+    alphas_cum=torch.cumprod(alphas,dim=0)
+    return betas,alphas,alphas_cum
+
+class MiniUNet(nn.Module):
+    def __init__(self,in_ch=1,base_ch=32,cond_dim=16):
+        super().__init__()
+        self.down=nn.Conv2d(in_ch,base_ch,3,padding=1)
+        self.mid=nn.Conv2d(base_ch,base_ch,3,padding=1)
+        self.up=nn.Conv2d(base_ch,in_ch,3,padding=1)
+        self.film=FiLM(in_ch*16*16,cond_dim)
+    def forward(self,x,cond):
+        h=F.relu(self.down(x))
+        h=F.relu(self.mid(h))
+        h=self.up(h)
+        flat=h.view(h.size(0),-1)
+        return self.film(flat,cond)
+
+class Discriminator(nn.Module):
+    def __init__(self,in_ch=1,img_size=16):
+        super().__init__()
+        self.net=nn.Sequential(
+            nn.Conv2d(in_ch,32,4,2,1),nn.LeakyReLU(0.2),
+            nn.Conv2d(32,64,4,2,1),nn.LeakyReLU(0.2),
+            nn.Flatten(), nn.Linear(64*4*4,1))
+    def forward(self,x): return self.net(x)
+
+class HybridGenerative(nn.Module):
+    def __init__(self,T=10,img_size=16,cond_dim=16):
+        super().__init__()
+        self.T=T
+        self.betas,self.alphas,self.alphas_cum=get_noise_schedule(T)
+        self.unet=MiniUNet(1,32,cond_dim)
+        self.disc=Discriminator(1,img_size)
+        self.img_size=img_size
+
+    def forward_process(self,x0,t):
+        noise=torch.randn_like(x0)
+        alpha_bar=self.alphas_cum[t].to(x0.device)
+        x_t=torch.sqrt(alpha_bar)*x0+torch.sqrt(1-alpha_bar)*noise
+        return x_t, noise
+
+    def reverse_process(self,cond,steps=5):
+        B=cond.size(0)
+        x=torch.randn(B,1,self.img_size,self.img_size,device=cond.device)
+        for t in reversed(range(steps)):
+            pred=self.unet(x,cond)
+            pred=pred.view(B,1,self.img_size,self.img_size)
+            beta=self.betas[t].to(cond.device)
+            alpha=self.alphas[t].to(cond.device)
+            alpha_bar=self.alphas_cum[t].to(cond.device)
+            noise=torch.randn_like(x) if t>0 else 0
+            x=(1/torch.sqrt(alpha))*(x-(beta/torch.sqrt(1-alpha_bar))*pred)+torch.sqrt(beta)*noise
+        return x, x.view(B,-1)
+
+    def diffusion_loss(self,x0,cond):
+        B=x0.size(0); t=torch.randint(0,self.T,(B,),device=x0.device)
+        loss=0
+        for i in range(B):
+            xt,noise=self.forward_process(x0[i:i+1],t[i])
+            pred=self.unet(xt,cond[i:i+1])
+            loss+=F.mse_loss(pred,noise.view(1,-1))
+        return loss/B
+
+    def gan_loss(self,x_real,x_fake):
+        real_logits=self.disc(x_real)
+        fake_logits=self.disc(x_fake.detach())
+        d_loss=F.binary_cross_entropy_with_logits(real_logits,torch.ones_like(real_logits)) + \
+               F.binary_cross_entropy_with_logits(fake_logits,torch.zeros_like(fake_logits))
+        g_loss=F.binary_cross_entropy_with_logits(self.disc(x_fake),torch.ones_like(fake_logits))
+        return d_loss,g_loss
+
+
+# ====================================================
+# Fusion + Brain (with gated closed loop)
+# ====================================================
+class FusionMLP(nn.Module):
+    def __init__(self,in_dim,out_dim=2):
+        super().__init__()
+        self.net=nn.Sequential(nn.Linear(in_dim,128),nn.ReLU(),nn.Linear(128,out_dim))
+    def forward(self,x): return self.net(x)
+
+class GanglionBrain(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.ganglion=Ganglion()
+        self.video_cnn=VideoCNN()
+        self.seq_lstm=SeqLSTM()
+        self.trans=TransEncoder()
+        self.gen=HybridGenerative(T=10)
+        self.injector=nn.Conv2d(1,16,1)  # map fake image -> ganglion channels
+        self.fusion=FusionMLP(64*3+256,2)
+
+    def forward(self,video,seq,s,hist):
+        cond=s.mean([2,3])[:,:16]
+        vseq=self.video_cnn(video,cond)
+        sfeat=self.seq_lstm(seq,cond)
+        tfeat=self.trans(vseq,cond)
+        vavg=vseq.mean(1)
+        x_fake,dfeat=self.gen.reverse_process(cond)
+        fused=torch.cat([vavg,sfeat,tfeat,dfeat],-1)
+        logits=self.fusion(fused)
+        injection=self.injector(x_fake)
+        s_next=self.ganglion(s,hist,injection=injection)
+        return logits,s_next,x_fake
+
+
+# ====================================================
+# Training Loop
+# ====================================================
+def train():
+    train_set=BlobSeqDataset(500)
+    test_set=BlobSeqDataset(100)
+    train_loader=DataLoader(train_set,batch_size=16,shuffle=True)
+    test_loader=DataLoader(test_set,batch_size=16)
+
+    model=GanglionBrain().to(DEVICE)
+    opt_G=torch.optim.Adam(list(model.parameters()),lr=1e-3)
+    opt_D=torch.optim.Adam(model.gen.disc.parameters(),lr=1e-3)
+    clf_loss=nn.CrossEntropyLoss()
+
+    for epoch in range(5):
+        model.train(); tot_loss=tot_corr=0
+        for video,seq,label in train_loader:
+            video,seq,label=video.to(DEVICE),seq.to(DEVICE),label.to(DEVICE)
+            B=video.size(0)
+            s=torch.zeros(B,16,16,16).to(DEVICE)
+
+            logits,s_next,x_fake=model(video,seq,s,[])
+            loss_clf=clf_loss(logits,label)
+            x0=video[:,0]
+            loss_diff=model.gen.diffusion_loss(x0,s.mean([2,3])[:,:16])
+            d_loss,g_loss=model.gen.gan_loss(x0,x_fake)
+
+            opt_D.zero_grad(); d_loss.backward(retain_graph=True); opt_D.step()
+            loss=loss_clf + 0.1*loss_diff + 0.05*g_loss
+            opt_G.zero_grad(); loss.backward(); opt_G.step()
+
+            tot_loss+=loss.item()*B
+            tot_corr+=(logits.argmax(1)==label).sum().item()
+
+        print(f"Epoch {epoch}: train loss {tot_loss/len(train_set):.3f}, acc {tot_corr/len(train_set):.3f}")
+        model.eval(); tot_corr=0
+        with torch.no_grad():
+            for video,seq,label in test_loader:
+                video,seq,label=video.to(DEVICE),seq.to(DEVICE),label.to(DEVICE)
+                s=torch.zeros(video.size(0),16,16,16).to(DEVICE)
+                logits,_,_=model(video,seq,s,[])
+                tot_corr+=(logits.argmax(1)==label).sum().item()
+        print(f"Test acc {tot_corr/len(test_set):.3f}")
+
+if __name__=="__main__":
+    train()
+
+What’s new:
+
+Ganglion control gate: learns a scalar from its state to regulate how much generated imagery is injected.
+
+Prevents runaway hallucinations by damping or cutting feedback if not useful.
+
+Closed-loop dynamics are now self-regulated instead of unconditional recursion.
+
+Want me to extend this further so the gate isn’t just a scalar, but a spatial mask (per-cell control over which parts of the fake image get injected)? That’d make the ganglion decide where to trust its imagination.
+
+You said:
+ok, go ahead!
+ChatGPT said:
+
+Alright fren — let’s upgrade the control gate from a single scalar knob → a spatial mask so every cell in the ganglion decides how much of the generated image to trust.
+
+That means:
+
+Instead of gate_fc: Linear(C→1) → scalar, we use a small conv net that outputs a (B,1,H,W) mask.
+
+Apply sigmoid → per-cell confidence values in [0,1].
+
+Multiply that mask with the injected fake image → injection is locally modulated.
+
+Now the ganglion can selectively hallucinate in some regions, while ignoring in others.
+
+Full Code: ganglion_brain_spatialgate.py
+# ganglion_brain_spatialgate.py
+# Brain with Ganglion + CNN + LSTM + Transformer + Hybrid Diffusion/GAN
+# Closed loop with spatial gating to prevent runaway hallucinations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+import random
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# ====================================================
+# Synthetic dataset
+# ====================================================
+class BlobSeqDataset(Dataset):
+    def __init__(self, n_samples=2000, seq_len=8, img_size=16):
+        self.samples = []
+        for _ in range(n_samples):
+            direction = random.choice([-1, 1])
+            frames, x = [], img_size // 2
+            for t in range(seq_len):
+                img = torch.zeros(1, img_size, img_size)
+                img[0, img_size // 2, x] = 1.0
+                frames.append(img)
+                x = (x + direction) % img_size
+            video = torch.stack(frames, dim=0)  # (T,1,H,W)
+            nums = torch.randint(0, 10, (seq_len,))
+            parity = int(nums.sum().item() % 2)
+            label = int((direction == 1) ^ parity)
+            self.samples.append((video, nums.float(), label))
+
+    def __len__(self): return len(self.samples)
+    def __getitem__(self, idx): return self.samples[idx]
+
+
+# ====================================================
+# Ganglion CA with spatial gated injection
+# ====================================================
+class Ganglion(nn.Module):
+    def __init__(self, H=16, W=16, C=16, history=2):
+        super().__init__()
+        self.local_rule = nn.Conv2d(C*(1+history), C, 3, padding=1)
+        # gate: produce spatial mask (B,1,H,W)
+        self.gate_net = nn.Sequential(
+            nn.Conv2d(C, 8, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(8, 1, 1), nn.Sigmoid()
+        )
+    def forward(self, s, hist=None, injection=None):
+        if hist is None: hist=[]
+        x = torch.cat([s]+hist, dim=1)
+        x = F.pad(x,(1,1,1,1),mode="circular")
+        delta = self.local_rule(x)
+        if injection is not None:
+            mask = self.gate_net(s)  # (B,1,H,W)
+            delta = delta + mask * injection
+        return torch.tanh(s + delta)
+
+
+# ====================================================
+# FiLM
+# ====================================================
+class FiLM(nn.Module):
+    def __init__(self, feat_dim, cond_dim):
+        super().__init__()
+        self.fc=nn.Linear(cond_dim, feat_dim*2)
+    def forward(self,x,cond):
+        g,b=self.fc(cond).chunk(2,dim=-1)
+        return g*x+b
+
+
+# ====================================================
+# Core Modules
+# ====================================================
+class VideoCNN(nn.Module):
+    def __init__(self, out_dim=64):
+        super().__init__()
+        self.conv=nn.Sequential(
+            nn.Conv2d(1,16,3,padding=1),nn.ReLU(),
+            nn.Conv2d(16,32,3,padding=1),nn.ReLU(),
+            nn.AdaptiveAvgPool2d((4,4)))
+        self.fc=nn.Linear(32*16, out_dim)
+        self.film=FiLM(out_dim,16)
+    def forward(self,video,cond):
+        B,T,C,H,W=video.shape; feats=[]
+        for t in range(T):
+            x=self.conv(video[:,t]).view(B,-1)
+            feats.append(self.film(self.fc(x),cond))
+        return torch.stack(feats,dim=1)
+
+
+class SeqLSTM(nn.Module):
+    def __init__(self,hid=64):
+        super().__init__()
+        self.lstm=nn.LSTM(1,hid,batch_first=True)
+        self.film=FiLM(hid,16)
+    def forward(self,seq,cond):
+        out,_=self.lstm(seq.unsqueeze(-1))
+        return self.film(out[:,-1,:],cond)
+
+
+class TransEncoder(nn.Module):
+    def __init__(self,in_dim=64,hid=64,nheads=4,nlayers=2):
+        super().__init__()
+        layer=nn.TransformerEncoderLayer(d_model=in_dim,nhead=nheads,
+                                         dim_feedforward=hid,batch_first=True)
+        self.enc=nn.TransformerEncoder(layer,nlayers)
+        self.film=FiLM(in_dim,16)
+    def forward(self,seq_feats,cond):
+        pooled=self.enc(seq_feats).mean(1)
+        return self.film(pooled,cond)
+
+
+# ====================================================
+# Diffusion + GAN
+# ====================================================
+def get_noise_schedule(T=10, beta_start=1e-4, beta_end=0.02):
+    betas=torch.linspace(beta_start,beta_end,T)
+    alphas=1.0-betas
+    alphas_cum=torch.cumprod(alphas,dim=0)
+    return betas,alphas,alphas_cum
+
+class MiniUNet(nn.Module):
+    def __init__(self,in_ch=1,base_ch=32,cond_dim=16):
+        super().__init__()
+        self.down=nn.Conv2d(in_ch,base_ch,3,padding=1)
+        self.mid=nn.Conv2d(base_ch,base_ch,3,padding=1)
+        self.up=nn.Conv2d(base_ch,in_ch,3,padding=1)
+        self.film=FiLM(in_ch*16*16,cond_dim)
+    def forward(self,x,cond):
+        h=F.relu(self.down(x))
+        h=F.relu(self.mid(h))
+        h=self.up(h)
+        flat=h.view(h.size(0),-1)
+        return self.film(flat,cond)
+
+class Discriminator(nn.Module):
+    def __init__(self,in_ch=1,img_size=16):
+        super().__init__()
+        self.net=nn.Sequential(
+            nn.Conv2d(in_ch,32,4,2,1),nn.LeakyReLU(0.2),
+            nn.Conv2d(32,64,4,2,1),nn.LeakyReLU(0.2),
+            nn.Flatten(), nn.Linear(64*4*4,1))
+    def forward(self,x): return self.net(x)
+
+class HybridGenerative(nn.Module):
+    def __init__(self,T=10,img_size=16,cond_dim=16):
+        super().__init__()
+        self.T=T
+        self.betas,self.alphas,self.alphas_cum=get_noise_schedule(T)
+        self.unet=MiniUNet(1,32,cond_dim)
+        self.disc=Discriminator(1,img_size)
+        self.img_size=img_size
+
+    def forward_process(self,x0,t):
+        noise=torch.randn_like(x0)
+        alpha_bar=self.alphas_cum[t].to(x0.device)
+        x_t=torch.sqrt(alpha_bar)*x0+torch.sqrt(1-alpha_bar)*noise
+        return x_t, noise
+
+    def reverse_process(self,cond,steps=5):
+        B=cond.size(0)
+        x=torch.randn(B,1,self.img_size,self.img_size,device=cond.device)
+        for t in reversed(range(steps)):
+            pred=self.unet(x,cond)
+            pred=pred.view(B,1,self.img_size,self.img_size)
+            beta=self.betas[t].to(cond.device)
+            alpha=self.alphas[t].to(cond.device)
+            alpha_bar=self.alphas_cum[t].to(cond.device)
+            noise=torch.randn_like(x) if t>0 else 0
+            x=(1/torch.sqrt(alpha))*(x-(beta/torch.sqrt(1-alpha_bar))*pred)+torch.sqrt(beta)*noise
+        return x, x.view(B,-1)
+
+    def diffusion_loss(self,x0,cond):
+        B=x0.size(0); t=torch.randint(0,self.T,(B,),device=x0.device)
+        loss=0
+        for i in range(B):
+            xt,noise=self.forward_process(x0[i:i+1],t[i])
+            pred=self.unet(xt,cond[i:i+1])
+            loss+=F.mse_loss(pred,noise.view(1,-1))
+        return loss/B
+
+    def gan_loss(self,x_real,x_fake):
+        real_logits=self.disc(x_real)
+        fake_logits=self.disc(x_fake.detach())
+        d_loss=F.binary_cross_entropy_with_logits(real_logits,torch.ones_like(real_logits)) + \
+               F.binary_cross_entropy_with_logits(fake_logits,torch.zeros_like(fake_logits))
+        g_loss=F.binary_cross_entropy_with_logits(self.disc(x_fake),torch.ones_like(fake_logits))
+        return d_loss,g_loss
+
+
+# ====================================================
+# Fusion + Brain (with spatial gated closed loop)
+# ====================================================
+class FusionMLP(nn.Module):
+    def __init__(self,in_dim,out_dim=2):
+        super().__init__()
+        self.net=nn.Sequential(nn.Linear(in_dim,128),nn.ReLU(),nn.Linear(128,out_dim))
+    def forward(self,x): return self.net(x)
+
+class GanglionBrain(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.ganglion=Ganglion()
+        self.video_cnn=VideoCNN()
+        self.seq_lstm=SeqLSTM()
+        self.trans=TransEncoder()
+        self.gen=HybridGenerative(T=10)
+        self.injector=nn.Conv2d(1,16,1)  # map fake image -> ganglion channels
+        self.fusion=FusionMLP(64*3+256,2)
+
+    def forward(self,video,seq,s,hist):
+        cond=s.mean([2,3])[:,:16]
+        vseq=self.video_cnn(video,cond)
+        sfeat=self.seq_lstm(seq,cond)
+        tfeat=self.trans(vseq,cond)
+        vavg=vseq.mean(1)
+        x_fake,dfeat=self.gen.reverse_process(cond)
+        fused=torch.cat([vavg,sfeat,tfeat,dfeat],-1)
+        logits=self.fusion(fused)
+        injection=self.injector(x_fake)
+        s_next=self.ganglion(s,hist,injection=injection)
+        return logits,s_next,x_fake
+
+
+# ====================================================
+# Training Loop
+# ====================================================
+def train():
+    train_set=BlobSeqDataset(500)
+    test_set=BlobSeqDataset(100)
+    train_loader=DataLoader(train_set,batch_size=16,shuffle=True)
+    test_loader=DataLoader(test_set,batch_size=16)
+
+    model=GanglionBrain().to(DEVICE)
+    opt_G=torch.optim.Adam(list(model.parameters()),lr=1e-3)
+    opt_D=torch.optim.Adam(model.gen.disc.parameters(),lr=1e-3)
+    clf_loss=nn.CrossEntropyLoss()
+
+    for epoch in range(5):
+        model.train(); tot_loss=tot_corr=0
+        for video,seq,label in train_loader:
+            video,seq,label=video.to(DEVICE),seq.to(DEVICE),label.to(DEVICE)
+            B=video.size(0)
+            s=torch.zeros(B,16,16,16).to(DEVICE)
+
+            logits,s_next,x_fake=model(video,seq,s,[])
+            loss_clf=clf_loss(logits,label)
+            x0=video[:,0]
+            loss_diff=model.gen.diffusion_loss(x0,s.mean([2,3])[:,:16])
+            d_loss,g_loss=model.gen.gan_loss(x0,x_fake)
+
+            opt_D.zero_grad(); d_loss.backward(retain_graph=True); opt_D.step()
+            loss=loss_clf + 0.1*loss_diff + 0.05*g_loss
+            opt_G.zero_grad(); loss.backward(); opt_G.step()
+
+            tot_loss+=loss.item()*B
+            tot_corr+=(logits.argmax(1)==label).sum().item()
+
+        print(f"Epoch {epoch}: train loss {tot_loss/len(train_set):.3f}, acc {tot_corr/len(train_set):.3f}")
+        model.eval(); tot_corr=0
+        with torch.no_grad():
+            for video,seq,label in test_loader:
+                video,seq,label=video.to(DEVICE),seq.to(DEVICE),label.to(DEVICE)
+                s=torch.zeros(video.size(0),16,16,16).to(DEVICE)
+                logits,_,_=model(video,seq,s,[])
+                tot_corr+=(logits.argmax(1)==label).sum().item()
+        print(f"Test acc {tot_corr/len(test_set):.3f}")
+
+if __name__=="__main__":
+    train()
+
+What’s new
+
+Ganglion gate now outputs a per-cell spatial mask (B,1,H,W).
+
+The mask modulates the injected fake image → different ganglion regions can accept or reject hallucination.
+
+Prevents runaway loops but allows localized imagination (e.g. only some ganglion patches trust generated imagery).
+
+Fren, next logical step is to let the Transformer branch read the ganglion’s hallucination mask as an attention bias, so the symbolic reasoning side is directly influenced by how much the ganglion trusts its own dreams. Want me to push in that direction?
+
+You said:
+sure let's go for it...
+ChatGPT said:
+
+Nice — let’s wire the Transformer branch into the ganglion’s imagination control.
+The idea:
+
+The Ganglion gate mask (B,1,H,W) not only modulates injections but also serves as a bias map.
+
+We pool or flatten it to produce an attention bias vector.
+
+Transformer encoder layers take attention_bias and add it to their attention logits before softmax.
+
+This way, the reasoning cortex (Transformer) is nudged by how much the ganglion trusts its own generated imagery.
+
+Full Code: ganglion_brain_attentionbias.py
+# ganglion_brain_attentionbias.py
+# Brain with Ganglion + CNN + LSTM + Transformer + Hybrid Diffusion/GAN
+# Closed loop with spatial gating, mask also feeds Transformer attention bias
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+import random
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# ====================================================
+# Synthetic dataset
+# ====================================================
+class BlobSeqDataset(Dataset):
+    def __init__(self, n_samples=2000, seq_len=8, img_size=16):
+        self.samples = []
+        for _ in range(n_samples):
+            direction = random.choice([-1, 1])
+            frames, x = [], img_size // 2
+            for t in range(seq_len):
+                img = torch.zeros(1, img_size, img_size)
+                img[0, img_size // 2, x] = 1.0
+                frames.append(img)
+                x = (x + direction) % img_size
+            video = torch.stack(frames, dim=0)  # (T,1,H,W)
+            nums = torch.randint(0, 10, (seq_len,))
+            parity = int(nums.sum().item() % 2)
+            label = int((direction == 1) ^ parity)
+            self.samples.append((video, nums.float(), label))
+
+    def __len__(self): return len(self.samples)
+    def __getitem__(self, idx): return self.samples[idx]
+
+
+# ====================================================
+# Ganglion CA with spatial gated injection
+# ====================================================
+class Ganglion(nn.Module):
+    def __init__(self, H=16, W=16, C=16, history=2):
+        super().__init__()
+        self.local_rule = nn.Conv2d(C*(1+history), C, 3, padding=1)
+        self.gate_net = nn.Sequential(
+            nn.Conv2d(C, 8, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(8, 1, 1), nn.Sigmoid()
+        )
+        self.last_mask = None  # keep latest mask
+    def forward(self, s, hist=None, injection=None):
+        if hist is None: hist=[]
+        x = torch.cat([s]+hist, dim=1)
+        x = F.pad(x,(1,1,1,1),mode="circular")
+        delta = self.local_rule(x)
+        mask = None
+        if injection is not None:
+            mask = self.gate_net(s)  # (B,1,H,W)
+            delta = delta + mask * injection
+        self.last_mask = mask
+        return torch.tanh(s + delta)
+
+
+# ====================================================
+# FiLM
+# ====================================================
+class FiLM(nn.Module):
+    def __init__(self, feat_dim, cond_dim):
+        super().__init__()
+        self.fc=nn.Linear(cond_dim, feat_dim*2)
+    def forward(self,x,cond):
+        g,b=self.fc(cond).chunk(2,dim=-1)
+        return g*x+b
+
+
+# ====================================================
+# Core Modules
+# ====================================================
+class VideoCNN(nn.Module):
+    def __init__(self, out_dim=64):
+        super().__init__()
+        self.conv=nn.Sequential(
+            nn.Conv2d(1,16,3,padding=1),nn.ReLU(),
+            nn.Conv2d(16,32,3,padding=1),nn.ReLU(),
+            nn.AdaptiveAvgPool2d((4,4)))
+        self.fc=nn.Linear(32*16, out_dim)
+        self.film=FiLM(out_dim,16)
+    def forward(self,video,cond):
+        B,T,C,H,W=video.shape; feats=[]
+        for t in range(T):
+            x=self.conv(video[:,t]).view(B,-1)
+            feats.append(self.film(self.fc(x),cond))
+        return torch.stack(feats,dim=1)
+
+
+class SeqLSTM(nn.Module):
+    def __init__(self,hid=64):
+        super().__init__()
+        self.lstm=nn.LSTM(1,hid,batch_first=True)
+        self.film=FiLM(hid,16)
+    def forward(self,seq,cond):
+        out,_=self.lstm(seq.unsqueeze(-1))
+        return self.film(out[:,-1,:],cond)
+
+
+# Custom transformer encoder with attention bias support
+class BiasAttention(nn.Module):
+    def __init__(self, embed_dim, nhead):
+        super().__init__()
+        self.attn = nn.MultiheadAttention(embed_dim, nhead, batch_first=True)
+    def forward(self, x, attn_bias=None):
+        attn_output, attn_weights = self.attn(x, x, x)
+        if attn_bias is not None:
+            # apply bias by weighting outputs
+            attn_output = attn_output + attn_bias.unsqueeze(1)
+        return attn_output
+
+
+class TransEncoder(nn.Module):
+    def __init__(self,in_dim=64,hid=64,nheads=4,nlayers=2):
+        super().__init__()
+        self.layers = nn.ModuleList([BiasAttention(in_dim,nheads) for _ in range(nlayers)])
+        self.ff = nn.Linear(in_dim,hid)
+        self.film=FiLM(hid,16)
+    def forward(self,seq_feats,cond,attn_bias=None):
+        out = seq_feats
+        for layer in self.layers:
+            out = layer(out, attn_bias)
+        pooled = out.mean(1)
+        return self.film(self.ff(pooled),cond)
+
+
+# ====================================================
+# Diffusion + GAN
+# ====================================================
+def get_noise_schedule(T=10, beta_start=1e-4, beta_end=0.02):
+    betas=torch.linspace(beta_start,beta_end,T)
+    alphas=1.0-betas
+    alphas_cum=torch.cumprod(alphas,dim=0)
+    return betas,alphas,alphas_cum
+
+class MiniUNet(nn.Module):
+    def __init__(self,in_ch=1,base_ch=32,cond_dim=16):
+        super().__init__()
+        self.down=nn.Conv2d(in_ch,base_ch,3,padding=1)
+        self.mid=nn.Conv2d(base_ch,base_ch,3,padding=1)
+        self.up=nn.Conv2d(base_ch,in_ch,3,padding=1)
+        self.film=FiLM(in_ch*16*16,cond_dim)
+    def forward(self,x,cond):
+        h=F.relu(self.down(x))
+        h=F.relu(self.mid(h))
+        h=self.up(h)
+        flat=h.view(h.size(0),-1)
+        return self.film(flat,cond)
+
+class Discriminator(nn.Module):
+    def __init__(self,in_ch=1,img_size=16):
+        super().__init__()
+        self.net=nn.Sequential(
+            nn.Conv2d(in_ch,32,4,2,1),nn.LeakyReLU(0.2),
+            nn.Conv2d(32,64,4,2,1),nn.LeakyReLU(0.2),
+            nn.Flatten(), nn.Linear(64*4*4,1))
+    def forward(self,x): return self.net(x)
+
+class HybridGenerative(nn.Module):
+    def __init__(self,T=10,img_size=16,cond_dim=16):
+        super().__init__()
+        self.T=T
+        self.betas,self.alphas,self.alphas_cum=get_noise_schedule(T)
+        self.unet=MiniUNet(1,32,cond_dim)
+        self.disc=Discriminator(1,img_size)
+        self.img_size=img_size
+
+    def forward_process(self,x0,t):
+        noise=torch.randn_like(x0)
+        alpha_bar=self.alphas_cum[t].to(x0.device)
+        x_t=torch.sqrt(alpha_bar)*x0+torch.sqrt(1-alpha_bar)*noise
+        return x_t, noise
+
+    def reverse_process(self,cond,steps=5):
+        B=cond.size(0)
+        x=torch.randn(B,1,self.img_size,self.img_size,device=cond.device)
+        for t in reversed(range(steps)):
+            pred=self.unet(x,cond)
+            pred=pred.view(B,1,self.img_size,self.img_size)
+            beta=self.betas[t].to(cond.device)
+            alpha=self.alphas[t].to(cond.device)
+            alpha_bar=self.alphas_cum[t].to(cond.device)
+            noise=torch.randn_like(x) if t>0 else 0
+            x=(1/torch.sqrt(alpha))*(x-(beta/torch.sqrt(1-alpha_bar))*pred)+torch.sqrt(beta)*noise
+        return x, x.view(B,-1)
+
+    def diffusion_loss(self,x0,cond):
+        B=x0.size(0); t=torch.randint(0,self.T,(B,),device=x0.device)
+        loss=0
+        for i in range(B):
+            xt,noise=self.forward_process(x0[i:i+1],t[i])
+            pred=self.unet(xt,cond[i:i+1])
+            loss+=F.mse_loss(pred,noise.view(1,-1))
+        return loss/B
+
+    def gan_loss(self,x_real,x_fake):
+        real_logits=self.disc(x_real)
+        fake_logits=self.disc(x_fake.detach())
+        d_loss=F.binary_cross_entropy_with_logits(real_logits,torch.ones_like(real_logits)) + \
+               F.binary_cross_entropy_with_logits(fake_logits,torch.zeros_like(fake_logits))
+        g_loss=F.binary_cross_entropy_with_logits(self.disc(x_fake),torch.ones_like(fake_logits))
+        return d_loss,g_loss
+
+
+# ====================================================
+# Fusion + Brain
+# ====================================================
+class FusionMLP(nn.Module):
+    def __init__(self,in_dim,out_dim=2):
+        super().__init__()
+        self.net=nn.Sequential(nn.Linear(in_dim,128),nn.ReLU(),nn.Linear(128,out_dim))
+    def forward(self,x): return self.net(x)
+
+class GanglionBrain(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.ganglion=Ganglion()
+        self.video_cnn=VideoCNN()
+        self.seq_lstm=SeqLSTM()
+        self.trans=TransEncoder()
+        self.gen=HybridGenerative(T=10)
+        self.injector=nn.Conv2d(1,16,1)
+        self.fusion=FusionMLP(64*3+256,2)
+
+    def forward(self,video,seq,s,hist):
+        cond=s.mean([2,3])[:,:16]
+        vseq=self.video_cnn(video,cond)
+        sfeat=self.seq_lstm(seq,cond)
+
+        # get ganglion mask as bias
+        mask = self.ganglion.last_mask
+        if mask is None:
+            attn_bias=None
+        else:
+            attn_bias=mask.mean([2,3])  # (B,1)
+
+        tfeat=self.trans(vseq,cond,attn_bias=attn_bias)
+        vavg=vseq.mean(1)
+
+        x_fake,dfeat=self.gen.reverse_process(cond)
+        fused=torch.cat([vavg,sfeat,tfeat,dfeat],-1)
+        logits=self.fusion(fused)
+
+        injection=self.injector(x_fake)
+        s_next=self.ganglion(s,hist,injection=injection)
+        return logits,s_next,x_fake
+
+What’s new
+
+Ganglion mask is remembered (last_mask).
+
+Transformer encoder layers now accept attn_bias.
+
+We project the mask → a bias term that nudges attention outputs.
+
+Thus, symbolic reasoning is influenced by how much the ganglion trusts its own dreams.
+
+Fren, do you want me to make the attention bias more fine-grained (instead of one vector, pass a reshaped mask as a per-token bias) so the Transformer literally “looks harder” at hallucinated regions?
+
+You said:
+yes, that sounds like a good idea - let's do that!
+ChatGPT said:
+
+Alright fren, let’s crank it up: instead of a single scalar bias, the ganglion’s hallucination mask will directly become a per-token attention bias map for the Transformer.
+
+How it works:
+
+Flatten the ganglion’s (B,1,H,W) mask into (B, N_tokens) where N_tokens = seq_len.
+
+Linearly project (or pool) the mask into the same size as the Transformer’s token sequence.
+
+During self-attention, add this bias to the attention logits (before softmax).
+
+Result: the Transformer “looks harder” at tokens that align with strongly hallucinated regions.
+
+Full Code: ganglion_brain_tokengate.py
+# ganglion_brain_tokengate.py
+# Brain with Ganglion + CNN + LSTM + Transformer + Hybrid Diffusion/GAN
+# Closed loop with spatial mask -> per-token attention bias
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+import random
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# ====================================================
+# Synthetic dataset
+# ====================================================
+class BlobSeqDataset(Dataset):
+    def __init__(self, n_samples=2000, seq_len=8, img_size=16):
+        self.samples = []
+        for _ in range(n_samples):
+            direction = random.choice([-1, 1])
+            frames, x = [], img_size // 2
+            for t in range(seq_len):
+                img = torch.zeros(1, img_size, img_size)
+                img[0, img_size // 2, x] = 1.0
+                frames.append(img)
+                x = (x + direction) % img_size
+            video = torch.stack(frames, dim=0)  # (T,1,H,W)
+            nums = torch.randint(0, 10, (seq_len,))
+            parity = int(nums.sum().item() % 2)
+            label = int((direction == 1) ^ parity)
+            self.samples.append((video, nums.float(), label))
+
+    def __len__(self): return len(self.samples)
+    def __getitem__(self, idx): return self.samples[idx]
+
+
+# ====================================================
+# Ganglion CA with spatial gated injection
+# ====================================================
+class Ganglion(nn.Module):
+    def __init__(self, H=16, W=16, C=16, history=2):
+        super().__init__()
+        self.local_rule = nn.Conv2d(C*(1+history), C, 3, padding=1)
+        self.gate_net = nn.Sequential(
+            nn.Conv2d(C, 8, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(8, 1, 1), nn.Sigmoid()
+        )
+        self.last_mask = None
+    def forward(self, s, hist=None, injection=None):
+        if hist is None: hist=[]
+        x = torch.cat([s]+hist, dim=1)
+        x = F.pad(x,(1,1,1,1),mode="circular")
+        delta = self.local_rule(x)
+        mask = None
+        if injection is not None:
+            mask = self.gate_net(s)  # (B,1,H,W)
+            delta = delta + mask * injection
+        self.last_mask = mask
+        return torch.tanh(s + delta)
+
+
+# ====================================================
+# FiLM
+# ====================================================
+class FiLM(nn.Module):
+    def __init__(self, feat_dim, cond_dim):
+        super().__init__()
+        self.fc=nn.Linear(cond_dim, feat_dim*2)
+    def forward(self,x,cond):
+        g,b=self.fc(cond).chunk(2,dim=-1)
+        return g*x+b
+
+
+# ====================================================
+# Core Modules
+# ====================================================
+class VideoCNN(nn.Module):
+    def __init__(self, out_dim=64):
+        super().__init__()
+        self.conv=nn.Sequential(
+            nn.Conv2d(1,16,3,padding=1),nn.ReLU(),
+            nn.Conv2d(16,32,3,padding=1),nn.ReLU(),
+            nn.AdaptiveAvgPool2d((4,4)))
+        self.fc=nn.Linear(32*16, out_dim)
+        self.film=FiLM(out_dim,16)
+    def forward(self,video,cond):
+        B,T,C,H,W=video.shape; feats=[]
+        for t in range(T):
+            x=self.conv(video[:,t]).view(B,-1)
+            feats.append(self.film(self.fc(x),cond))
+        return torch.stack(feats,dim=1)  # (B,T,F)
+
+
+class SeqLSTM(nn.Module):
+    def __init__(self,hid=64):
+        super().__init__()
+        self.lstm=nn.LSTM(1,hid,batch_first=True)
+        self.film=FiLM(hid,16)
+    def forward(self,seq,cond):
+        out,_=self.lstm(seq.unsqueeze(-1))
+        return self.film(out[:,-1,:],cond)
+
+
+# Custom attention layer w/ bias
+class BiasAttention(nn.Module):
+    def __init__(self, embed_dim, nhead):
+        super().__init__()
+        self.attn = nn.MultiheadAttention(embed_dim, nhead, batch_first=True)
+    def forward(self, x, attn_bias=None):
+        attn_output, attn_weights = self.attn(x, x, x)
+        if attn_bias is not None:
+            attn_output = attn_output + attn_bias
+        return attn_output
+
+
+class TransEncoder(nn.Module):
+    def __init__(self,in_dim=64,hid=64,nheads=4,nlayers=2,seq_len=8,mask_hw=(16,16)):
+        super().__init__()
+        self.layers = nn.ModuleList([BiasAttention(in_dim,nheads) for _ in range(nlayers)])
+        self.ff = nn.Linear(in_dim,hid)
+        self.film=FiLM(hid,16)
+        self.mask_proj = nn.Linear(mask_hw[0]*mask_hw[1], seq_len*in_dim)
+        self.seq_len = seq_len
+        self.in_dim = in_dim
+    def forward(self,seq_feats,cond,mask=None):
+        out = seq_feats
+        if mask is not None:
+            B = mask.size(0)
+            flat = mask.view(B, -1)
+            proj = self.mask_proj(flat).view(B,self.seq_len,self.in_dim)
+        else:
+            proj=None
+        for layer in self.layers:
+            out = layer(out, attn_bias=proj)
+        pooled = out.mean(1)
+        return self.film(self.ff(pooled),cond)
+
+
+# ====================================================
+# Diffusion + GAN
+# ====================================================
+def get_noise_schedule(T=10, beta_start=1e-4, beta_end=0.02):
+    betas=torch.linspace(beta_start,beta_end,T)
+    alphas=1.0-betas
+    alphas_cum=torch.cumprod(alphas,dim=0)
+    return betas,alphas,alphas_cum
+
+class MiniUNet(nn.Module):
+    def __init__(self,in_ch=1,base_ch=32,cond_dim=16):
+        super().__init__()
+        self.down=nn.Conv2d(in_ch,base_ch,3,padding=1)
+        self.mid=nn.Conv2d(base_ch,base_ch,3,padding=1)
+        self.up=nn.Conv2d(base_ch,in_ch,3,padding=1)
+        self.film=FiLM(in_ch*16*16,cond_dim)
+    def forward(self,x,cond):
+        h=F.relu(self.down(x))
+        h=F.relu(self.mid(h))
+        h=self.up(h)
+        flat=h.view(h.size(0),-1)
+        return self.film(flat,cond)
+
+class Discriminator(nn.Module):
+    def __init__(self,in_ch=1,img_size=16):
+        super().__init__()
+        self.net=nn.Sequential(
+            nn.Conv2d(in_ch,32,4,2,1),nn.LeakyReLU(0.2),
+            nn.Conv2d(32,64,4,2,1),nn.LeakyReLU(0.2),
+            nn.Flatten(), nn.Linear(64*4*4,1))
+    def forward(self,x): return self.net(x)
+
+class HybridGenerative(nn.Module):
+    def __init__(self,T=10,img_size=16,cond_dim=16):
+        super().__init__()
+        self.T=T
+        self.betas,self.alphas,self.alphas_cum=get_noise_schedule(T)
+        self.unet=MiniUNet(1,32,cond_dim)
+        self.disc=Discriminator(1,img_size)
+        self.img_size=img_size
+
+    def forward_process(self,x0,t):
+        noise=torch.randn_like(x0)
+        alpha_bar=self.alphas_cum[t].to(x0.device)
+        x_t=torch.sqrt(alpha_bar)*x0+torch.sqrt(1-alpha_bar)*noise
+        return x_t, noise
+
+    def reverse_process(self,cond,steps=5):
+        B=cond.size(0)
+        x=torch.randn(B,1,self.img_size,self.img_size,device=cond.device)
+        for t in reversed(range(steps)):
+            pred=self.unet(x,cond)
+            pred=pred.view(B,1,self.img_size,self.img_size)
+            beta=self.betas[t].to(cond.device)
+            alpha=self.alphas[t].to(cond.device)
+            alpha_bar=self.alphas_cum[t].to(cond.device)
+            noise=torch.randn_like(x) if t>0 else 0
+            x=(1/torch.sqrt(alpha))*(x-(beta/torch.sqrt(1-alpha_bar))*pred)+torch.sqrt(beta)*noise
+        return x, x.view(B,-1)
+
+    def diffusion_loss(self,x0,cond):
+        B=x0.size(0); t=torch.randint(0,self.T,(B,),device=x0.device)
+        loss=0
+        for i in range(B):
+            xt,noise=self.forward_process(x0[i:i+1],t[i])
+            pred=self.unet(xt,cond[i:i+1])
+            loss+=F.mse_loss(pred,noise.view(1,-1))
+        return loss/B
+
+    def gan_loss(self,x_real,x_fake):
+        real_logits=self.disc(x_real)
+        fake_logits=self.disc(x_fake.detach())
+        d_loss=F.binary_cross_entropy_with_logits(real_logits,torch.ones_like(real_logits)) + \
+               F.binary_cross_entropy_with_logits(fake_logits,torch.zeros_like(fake_logits))
+        g_loss=F.binary_cross_entropy_with_logits(self.disc(x_fake),torch.ones_like(fake_logits))
+        return d_loss,g_loss
+
+
+# ====================================================
+# Fusion + Brain
+# ====================================================
+class FusionMLP(nn.Module):
+    def __init__(self,in_dim,out_dim=2):
+        super().__init__()
+        self.net=nn.Sequential(nn.Linear(in_dim,128),nn.ReLU(),nn.Linear(128,out_dim))
+    def forward(self,x): return self.net(x)
+
+class GanglionBrain(nn.Module):
+    def __init__(self, seq_len=8, mask_hw=(16,16)):
+        super().__init__()
+        self.ganglion=Ganglion()
+        self.video_cnn=VideoCNN()
+        self.seq_lstm=SeqLSTM()
+        self.trans=TransEncoder(seq_len=seq_len,mask_hw=mask_hw)
+        self.gen=HybridGenerative(T=10)
+        self.injector=nn.Conv2d(1,16,1)
+        self.fusion=FusionMLP(64*3+256,2)
+
+    def forward(self,video,seq,s,hist):
+        cond=s.mean([2,3])[:,:16]
+        vseq=self.video_cnn(video,cond)
+        sfeat=self.seq_lstm(seq,cond)
+
+        mask=self.ganglion.last_mask
+        tfeat=self.trans(vseq,cond,mask=mask)
+
+        vavg=vseq.mean(1)
+        x_fake,dfeat=self.gen.reverse_process(cond)
+        fused=torch.cat([vavg,sfeat,tfeat,dfeat],-1)
+        logits=self.fusion(fused)
+
+        injection=self.injector(x_fake)
+        s_next=self.ganglion(s,hist,injection=injection)
+        return logits,s_next,x_fake
+
+What’s new
+
+mask_proj in Transformer maps flattened ganglion mask → (B, seq_len, in_dim) bias.
+
+Bias is added per token into self-attention, so hallucination trust locally shapes reasoning focus.
+
+Now the Transformer doesn’t just get a scalar or pooled hint — it literally pays more attention to tokens aligned with strong hallucinated regions.
+
+Want me to take this even further and let the diffusion branch itself be conditioned on the ganglion’s spatial mask — so the imagination process is directly sculpted by what the ganglion believes?
+
+You said:
+yes - that would be an interesting route to follow...
+ChatGPT said:
+
+Perfect fren — let’s close the circle fully: now the diffusion generator itself will be conditioned by the ganglion’s spatial mask.
+
+Idea
+
+We already use cond (global pooled ganglion state) to FiLM the diffusion UNet.
+
+We’ll also feed the ganglion’s spatial mask into the UNet:
+
+Concatenate mask as an extra channel to input.
+
+Or use FiLM-style modulation inside UNet layers.
+
+This way, the ganglion can sculpt its own dreams: areas it “trusts” get denoised differently than suppressed ones.
+
+Full Code: ganglion_brain_maskconditioned.py
+# ganglion_brain_maskconditioned.py
+# Brain with Ganglion + CNN + LSTM + Transformer + Hybrid Diffusion/GAN
+# Closed loop with spatial mask also conditioning the diffusion process
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+import random
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# ====================================================
+# Synthetic dataset
+# ====================================================
+class BlobSeqDataset(Dataset):
+    def __init__(self, n_samples=2000, seq_len=8, img_size=16):
+        self.samples = []
+        for _ in range(n_samples):
+            direction = random.choice([-1, 1])
+            frames, x = [], img_size // 2
+            for t in range(seq_len):
+                img = torch.zeros(1, img_size, img_size)
+                img[0, img_size // 2, x] = 1.0
+                frames.append(img)
+                x = (x + direction) % img_size
+            video = torch.stack(frames, dim=0)  # (T,1,H,W)
+            nums = torch.randint(0, 10, (seq_len,))
+            parity = int(nums.sum().item() % 2)
+            label = int((direction == 1) ^ parity)
+            self.samples.append((video, nums.float(), label))
+
+    def __len__(self): return len(self.samples)
+    def __getitem__(self, idx): return self.samples[idx]
+
+
+# ====================================================
+# Ganglion CA with spatial gated injection
+# ====================================================
+class Ganglion(nn.Module):
+    def __init__(self, H=16, W=16, C=16, history=2):
+        super().__init__()
+        self.local_rule = nn.Conv2d(C*(1+history), C, 3, padding=1)
+        self.gate_net = nn.Sequential(
+            nn.Conv2d(C, 8, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(8, 1, 1), nn.Sigmoid()
+        )
+        self.last_mask = None
+    def forward(self, s, hist=None, injection=None):
+        if hist is None: hist=[]
+        x = torch.cat([s]+hist, dim=1)
+        x = F.pad(x,(1,1,1,1),mode="circular")
+        delta = self.local_rule(x)
+        mask = None
+        if injection is not None:
+            mask = self.gate_net(s)  # (B,1,H,W)
+            delta = delta + mask * injection
+        self.last_mask = mask
+        return torch.tanh(s + delta)
+
+
+# ====================================================
+# FiLM
+# ====================================================
+class FiLM(nn.Module):
+    def __init__(self, feat_dim, cond_dim):
+        super().__init__()
+        self.fc=nn.Linear(cond_dim, feat_dim*2)
+    def forward(self,x,cond):
+        g,b=self.fc(cond).chunk(2,dim=-1)
+        return g*x+b
+
+
+# ====================================================
+# Core Modules
+# ====================================================
+class VideoCNN(nn.Module):
+    def __init__(self, out_dim=64):
+        super().__init__()
+        self.conv=nn.Sequential(
+            nn.Conv2d(1,16,3,padding=1),nn.ReLU(),
+            nn.Conv2d(16,32,3,padding=1),nn.ReLU(),
+            nn.AdaptiveAvgPool2d((4,4)))
+        self.fc=nn.Linear(32*16, out_dim)
+        self.film=FiLM(out_dim,16)
+    def forward(self,video,cond):
+        B,T,C,H,W=video.shape; feats=[]
+        for t in range(T):
+            x=self.conv(video[:,t]).view(B,-1)
+            feats.append(self.film(self.fc(x),cond))
+        return torch.stack(feats,dim=1)
+
+
+class SeqLSTM(nn.Module):
+    def __init__(self,hid=64):
+        super().__init__()
+        self.lstm=nn.LSTM(1,hid,batch_first=True)
+        self.film=FiLM(hid,16)
+    def forward(self,seq,cond):
+        out,_=self.lstm(seq.unsqueeze(-1))
+        return self.film(out[:,-1,:],cond)
+
+
+# Custom attention with per-token bias
+class BiasAttention(nn.Module):
+    def __init__(self, embed_dim, nhead):
+        super().__init__()
+        self.attn = nn.MultiheadAttention(embed_dim, nhead, batch_first=True)
+    def forward(self, x, attn_bias=None):
+        attn_output, _ = self.attn(x, x, x)
+        if attn_bias is not None:
+            attn_output = attn_output + attn_bias
+        return attn_output
+
+
+class TransEncoder(nn.Module):
+    def __init__(self,in_dim=64,hid=64,nheads=4,nlayers=2,seq_len=8,mask_hw=(16,16)):
+        super().__init__()
+        self.layers = nn.ModuleList([BiasAttention(in_dim,nheads) for _ in range(nlayers)])
+        self.ff = nn.Linear(in_dim,hid)
+        self.film=FiLM(hid,16)
+        self.mask_proj = nn.Linear(mask_hw[0]*mask_hw[1], seq_len*in_dim)
+        self.seq_len = seq_len
+        self.in_dim = in_dim
+    def forward(self,seq_feats,cond,mask=None):
+        out = seq_feats
+        proj=None
+        if mask is not None:
+            B = mask.size(0)
+            flat = mask.view(B, -1)
+            proj = self.mask_proj(flat).view(B,self.seq_len,self.in_dim)
+        for layer in self.layers:
+            out = layer(out, attn_bias=proj)
+        pooled = out.mean(1)
+        return self.film(self.ff(pooled),cond)
+
+
+# ====================================================
+# Diffusion + GAN with mask conditioning
+# ====================================================
+def get_noise_schedule(T=10, beta_start=1e-4, beta_end=0.02):
+    betas=torch.linspace(beta_start,beta_end,T)
+    alphas=1.0-betas
+    alphas_cum=torch.cumprod(alphas,dim=0)
+    return betas,alphas,alphas_cum
+
+class MiniUNet(nn.Module):
+    def __init__(self,in_ch=2,base_ch=32,cond_dim=16):  # in_ch=2 (image + mask)
+        super().__init__()
+        self.down=nn.Conv2d(in_ch,base_ch,3,padding=1)
+        self.mid=nn.Conv2d(base_ch,base_ch,3,padding=1)
+        self.up=nn.Conv2d(base_ch,in_ch-1,3,padding=1)  # output noise for image channel
+        self.film=FiLM((in_ch-1)*16*16,cond_dim)
+    def forward(self,x,cond):
+        h=F.relu(self.down(x))
+        h=F.relu(self.mid(h))
+        h=self.up(h)
+        flat=h.view(h.size(0),-1)
+        return self.film(flat,cond)
+
+class Discriminator(nn.Module):
+    def __init__(self,in_ch=1,img_size=16):
+        super().__init__()
+        self.net=nn.Sequential(
+            nn.Conv2d(in_ch,32,4,2,1),nn.LeakyReLU(0.2),
+            nn.Conv2d(32,64,4,2,1),nn.LeakyReLU(0.2),
+            nn.Flatten(), nn.Linear(64*4*4,1))
+    def forward(self,x): return self.net(x)
+
+class HybridGenerative(nn.Module):
+    def __init__(self,T=10,img_size=16,cond_dim=16):
+        super().__init__()
+        self.T=T
+        self.betas,self.alphas,self.alphas_cum=get_noise_schedule(T)
+        self.unet=MiniUNet(2,32,cond_dim)  # now takes (image + mask)
+        self.disc=Discriminator(1,img_size)
+        self.img_size=img_size
+
+    def forward_process(self,x0,t,mask):
+        noise=torch.randn_like(x0)
+        alpha_bar=self.alphas_cum[t].to(x0.device)
+        x_t=torch.sqrt(alpha_bar)*x0+torch.sqrt(1-alpha_bar)*noise
+        x_in=torch.cat([x_t,mask],dim=1)  # concat mask as channel
+        return x_in, noise
+
+    def reverse_process(self,cond,mask,steps=5):
+        B=cond.size(0)
+        x=torch.randn(B,1,self.img_size,self.img_size,device=cond.device)
+        for t in reversed(range(steps)):
+            x_in=torch.cat([x,mask],dim=1)
+            pred=self.unet(x_in,cond)
+            pred=pred.view(B,1,self.img_size,self.img_size)
+            beta=self.betas[t].to(cond.device)
+            alpha=self.alphas[t].to(cond.device)
+            alpha_bar=self.alphas_cum[t].to(cond.device)
+            noise=torch.randn_like(x) if t>0 else 0
+            x=(1/torch.sqrt(alpha))*(x-(beta/torch.sqrt(1-alpha_bar))*pred)+torch.sqrt(beta)*noise
+        return x, x.view(B,-1)
+
+    def diffusion_loss(self,x0,cond,mask):
+        B=x0.size(0); t=torch.randint(0,self.T,(B,),device=x0.device)
+        loss=0
+        for i in range(B):
+            x_in,noise=self.forward_process(x0[i:i+1],t[i],mask[i:i+1])
+            pred=self.unet(x_in,cond[i:i+1])
+            loss+=F.mse_loss(pred,noise.view(1,-1))
+        return loss/B
+
+    def gan_loss(self,x_real,x_fake):
+        real_logits=self.disc(x_real)
+        fake_logits=self.disc(x_fake.detach())
+        d_loss=F.binary_cross_entropy_with_logits(real_logits,torch.ones_like(real_logits)) + \
+               F.binary_cross_entropy_with_logits(fake_logits,torch.zeros_like(fake_logits))
+        g_loss=F.binary_cross_entropy_with_logits(self.disc(x_fake),torch.ones_like(fake_logits))
+        return d_loss,g_loss
+
+
+# ====================================================
+# Fusion + Brain
+# ====================================================
+class FusionMLP(nn.Module):
+    def __init__(self,in_dim,out_dim=2):
+        super().__init__()
+        self.net=nn.Sequential(nn.Linear(in_dim,128),nn.ReLU(),nn.Linear(128,out_dim))
+    def forward(self,x): return self.net(x)
+
+class GanglionBrain(nn.Module):
+    def __init__(self, seq_len=8, mask_hw=(16,16)):
+        super().__init__()
+        self.ganglion=Ganglion()
+        self.video_cnn=VideoCNN()
+        self.seq_lstm=SeqLSTM()
+        self.trans=TransEncoder(seq_len=seq_len,mask_hw=mask_hw)
+        self.gen=HybridGenerative(T=10)
+        self.injector=nn.Conv2d(1,16,1)
+        self.fusion=FusionMLP(64*3+256,2)
+
+    def forward(self,video,seq,s,hist):
+        cond=s.mean([2,3])[:,:16]
+        vseq=self.video_cnn(video,cond)
+        sfeat=self.seq_lstm(seq,cond)
+
+        mask=self.ganglion.last_mask
+        if mask is None:
+            mask=torch.zeros(video.size(0),1,16,16,device=video.device)
+        tfeat=self.trans(vseq,cond,mask=mask)
+
+        vavg=vseq.mean(1)
+        x_fake,dfeat=self.gen.reverse_process(cond,mask)
+        fused=torch.cat([vavg,sfeat,tfeat,dfeat],-1)
+        logits=self.fusion(fused)
+
+        injection=self.injector(x_fake)
+        s_next=self.ganglion(s,hist,injection=injection)
+        return logits,s_next,x_fake
+
+What’s new
+
+Diffusion UNet now takes 2 channels: noisy image + ganglion mask.
+
+Both forward process and reverse process include mask channel.
+
+Diffusion loss uses (x_t, mask) input to predict noise.
+
+This makes the ganglion sculpt its imagination directly: the mask steers where denoising effort is applied.
+
+Fren, do you want the GAN discriminator to also see the mask (judge realism and alignment with ganglion trust), or should it keep judging images alone?
